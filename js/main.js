@@ -479,6 +479,74 @@ function renderEventPopup(events) {
   popup.querySelector('#event-popup-close').addEventListener('click', closePopup);
   popup.querySelector('#event-popup-overlay').addEventListener('click', closePopup);
 }
+
+/* ===== POPUP LIVE ===== */
+let liveAffiche = null;
+
+// Retourne le live en cours, null s'il n'y en a pas, undefined en cas d'erreur
+async function getLive() {
+  const { pageId, accessToken } = CONFIG.facebook;
+  try {
+    const url = `https://graph.facebook.com/v19.0/${pageId}/live_videos?fields=id,status,title,permalink_url&limit=5&access_token=${accessToken}`;
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Erreur HTTP Facebook Live: ${res.status}`);
+    const data = await res.json();
+    return (data.data || []).find(v => v.status === 'LIVE') || null;
+  } catch (err) {
+    console.error('Popup live error:', err);
+    return undefined;
+  }
+}
+
+function renderLivePopup(live) {
+  document.getElementById('event-popup')?.remove();
+
+  const lien = new URL(live.permalink_url, 'https://www.facebook.com').href;
+  const popup = document.createElement('div');
+  popup.id = 'event-popup';
+  popup.dataset.live = 'true';
+  popup.innerHTML = `
+    <div class="event-popup__overlay"></div>
+    <div class="event-popup__box">
+      <button class="event-popup__close" aria-label="Fermer">✕</button>
+      <div class="event-popup__body">
+        <h3>🔴 Nous sommes en direct</h3>
+        <p class="event-popup__msg">${escapeHTML(live.title || 'Rejoignez-nous maintenant.')}</p>
+        <a href="${lien}" target="_blank" rel="noopener" class="event-popup__btn">Regarder le direct</a>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(popup);
+  setTimeout(() => popup.classList.add('event-popup--visible'), 50);
+
+  popup.querySelectorAll('.event-popup__close, .event-popup__overlay')
+    .forEach(el => el.addEventListener('click', () => popup.remove()));
+}
+
+async function verifierLive() {
+  const live = await getLive();
+
+  if (live === undefined) return false;
+
+  if (!live) {
+    document.querySelector('#event-popup[data-live]')?.remove();
+    liveAffiche = null;
+    return false;
+  }
+
+  if (live.id !== liveAffiche) {
+    liveAffiche = live.id;
+    renderLivePopup(live);
+  }
+  return true;
+}
+
+async function initPopups() {
+  if (!(await verifierLive())) await loadPopupEvenement();
+  setInterval(verifierLive, 30000);
+}
+
 // ---- DOMContentLoaded (Gestionnaire global des écouteurs) ----
 document.addEventListener('DOMContentLoaded', () => {
 
