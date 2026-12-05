@@ -194,21 +194,25 @@ async function loadContent(platform) {
 
 /* ============================================================
    POPUP ÉVÉNEMENT — CEP Berée
-   - Affiche TOUS les événements à venir (plus un seul)
-   - S'affiche INSTANTANÉMENT au chargement de la page
-   - Auto-scroll automatique toutes les 4 secondes si plusieurs événements
-   - Ignore 100% des événements dont la date est dépassée
-   - Gère les dates sur un jour et sur plusieurs jours
-   - Filtre STRICT : le post doit obligatoirement avoir un mot-clé 
-     écrit par l'utilisateur (ignore les hashtags, la ponctuation,
-     et les textes automatiques de Facebook)
+   - Affiche tous les événements à venir
+   - Défilement automatique toutes les 4 secondes
+   - Ignore les événements dont la date est dépassée
+   - Gère les dates sur un ou plusieurs jours
+   - Le mot-clé doit être écrit dans le texte (hashtags et liens ignorés)
    ============================================================ */
 
-// Fonction de sécurité pour couper le texte (évite l'erreur "truncate is not defined")
 function safeTruncate(str, maxLen = 150) {
   if (!str) return '';
   if (str.length <= maxLen) return str;
   return str.substring(0, maxLen) + '...';
+}
+
+function escapeHTML(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 const MOIS_MAP = {
@@ -218,9 +222,6 @@ const MOIS_MAP = {
 };
 const MOIS_PATTERN = Object.keys(MOIS_MAP).join('|');
 
-/**
- * Déduit l'année de manière sécurisée si elle n'est pas écrite dans le post.
- */
 function resolveYear(mois, jour, anneeStr) {
   if (anneeStr) return parseInt(anneeStr, 10);
 
@@ -228,42 +229,33 @@ function resolveYear(mois, jour, anneeStr) {
   let annee = now.getFullYear();
   const currentMonth = now.getMonth() + 1;
 
-  if (currentMonth >= 11 && mois <= 2) {
-    annee += 1;
-  } else if (currentMonth <= 2 && mois >= 11) {
-    annee -= 1;
-  }
+  if (currentMonth >= 11 && mois <= 2) annee += 1;
+  else if (currentMonth <= 2 && mois >= 11) annee -= 1;
 
   return annee;
 }
 
-/**
- * Extrait toutes les plages de dates (début/fin) trouvées dans le texte d'un post.
- */
 function extractDateRanges(message) {
   if (!message) return [];
   const ranges = [];
   const consumed = [];
+  let match;
 
-  // 1. Plages explicites : "du 12 au 17 août"
+  // 1. Plages : "du 12 au 17 août"
   const rangeRegex = new RegExp(
     `du\\s+(\\d{1,2})(?:er)?(?:\\s+(${MOIS_PATTERN}))?\\s+au\\s+(\\d{1,2})(?:er)?\\s+(${MOIS_PATTERN})(?:\\s+(\\d{4}))?`,
     'gi'
   );
 
-  let match;
   while ((match = rangeRegex.exec(message)) !== null) {
     const jourDebut = parseInt(match[1], 10);
-    const moisFinNom = match[4].toLowerCase();
-    const moisDebutNom = (match[2] || match[4]).toLowerCase();
     const jourFin = parseInt(match[3], 10);
-    const moisDebut = MOIS_MAP[moisDebutNom];
-    const moisFin = MOIS_MAP[moisFinNom];
+    const moisDebut = MOIS_MAP[(match[2] || match[4]).toLowerCase()];
+    const moisFin = MOIS_MAP[match[4].toLowerCase()];
 
     if (jourDebut && moisDebut && jourFin && moisFin) {
       const annee = resolveYear(moisFin, jourFin, match[5]);
-      let anneeDebut = annee;
-      if (moisDebut > moisFin) anneeDebut = annee - 1;
+      const anneeDebut = moisDebut > moisFin ? annee - 1 : annee;
 
       ranges.push({
         start: new Date(anneeDebut, moisDebut - 1, jourDebut),
@@ -280,21 +272,20 @@ function extractDateRanges(message) {
   );
 
   while ((match = singleRegex.exec(message)) !== null) {
-    const dejaUtilise = consumed.some(([s, e]) => match.index >= s && match.index < e);
-    if (dejaUtilise) continue;
+    if (consumed.some(([s, e]) => match.index >= s && match.index < e)) continue;
 
     let jour, mois, annee;
     if (match[3]) {
       jour = parseInt(match[1], 10);
       mois = parseInt(match[2], 10);
       annee = parseInt(match[3], 10);
-    } else if (match[5]) {
+    } else {
       jour = parseInt(match[4], 10);
       mois = MOIS_MAP[match[5].toLowerCase()];
       annee = resolveYear(mois, jour, match[6]);
     }
 
-    if (jour && mois && annee) {
+    if (jour >= 1 && jour <= 31 && mois >= 1 && mois <= 12 && annee) {
       ranges.push({
         start: new Date(annee, mois - 1, jour),
         end: new Date(annee, mois - 1, jour, 23, 59, 59)
@@ -306,14 +297,9 @@ function extractDateRanges(message) {
 }
 
 function getEventStatus(message) {
-  const ranges = extractDateRanges(message);
   const now = new Date();
+  const upcoming = extractDateRanges(message).filter(r => r.end >= now);
 
-  if (ranges.length === 0) {
-    return { isUpcoming: false, earliestStart: null };
-  }
-
-  const upcoming = ranges.filter(r => r.end >= now);
   if (upcoming.length === 0) {
     return { isUpcoming: false, earliestStart: null };
   }
@@ -322,9 +308,6 @@ function getEventStatus(message) {
   return { isUpcoming: true, earliestStart };
 }
 
-/**
- * Retire les accents et met en minuscules pour comparer.
- */
 function foldText(str) {
   return str
     .toLowerCase()
@@ -332,73 +315,26 @@ function foldText(str) {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
-/**
- * Un voisin est "autorisé" s'il s'agit d'un espace, d'une ponctuation
- * de phrase normale, ou du début/fin du texte.
- */
-function isAllowedNeighbor(ch) {
-  if (ch === undefined) return true;
-  return /[\s.,'"!?:;()\-\u2019\u2018\u201c\u201d\u00AB\u00BB\n\r]/.test(ch);
-}
+function hasKeyword(rawText, keywords) {
+  const text = foldText(
+    rawText.replace(/https?:\/\/\S+|#[\p{L}\p{M}\p{N}_]+/gu, ' ')
+  );
 
-/**
- * Analyse un texte pour un mot-clé donné : cherche TOUTES ses occurrences
- * et détermine s'il en existe au moins une "propre" (voisins autorisés)
- * et/ou au moins une "sale" (collée à un # ou caractère spécial).
- */
-function analyzeKeyword(rawText, keyword) {
-  const text = foldText(rawText);
-  const kw = foldText(keyword);
-  let fromIndex = 0;
-  let hasClean = false;
-  let hasDirty = false;
-
-  while (true) {
-    const idx = text.indexOf(kw, fromIndex);
-    if (idx === -1) break;
-
-    const before = text[idx - 1];
-    const after  = text[idx + kw.length];
-
-    if (isAllowedNeighbor(before) && isAllowedNeighbor(after)) {
-      hasClean = true;
-    } else {
-      hasDirty = true;
-    }
-
-    fromIndex = idx + 1;
-  }
-
-  return { hasClean, hasDirty };
-}
-
-/**
- * Analyse le post entier sur la liste de mots-clés.
- * - dirty: au moins un mot-clé est collé à un caractère spécial quelque part
- * - clean: au moins un mot-clé apparaît proprement
- */
-function analyzePost(rawText, keywords) {
-  let hasClean = false;
-  let hasDirty = false;
-
-  keywords.forEach(kw => {
-    const result = analyzeKeyword(rawText, kw);
-    if (result.hasClean) hasClean = true;
-    if (result.hasDirty) hasDirty = true;
+  return keywords.some(kw => {
+    const pattern = foldText(kw).replace(/\s+/g, '\\s+');
+    return new RegExp(`(?<![\\p{L}\\p{N}])${pattern}s?(?![\\p{L}\\p{N}])`, 'u').test(text);
   });
-
-  return { hasClean, hasDirty };
 }
 
 async function loadPopupEvenement() {
   const { pageId, accessToken } = CONFIG.facebook;
 
+  // Les accents sont gérés automatiquement par foldText
   const KEYWORDS = [
     'mardi enseignement', 'jeudi enseignement', 'culte dominical',
-    'rencontre des jeunes', 'retraite',  'séminaire', 'seminaire',
-    'service spécial', 'prière', 'priere', 'convention',
-    'nuit de prière', 'nuit de priere','évangélisation', 'evangelisation',
-     'rencontre des femmes', 'déliez-le', 'deliez-le', 'sainte cène', 'saint cene'
+    'rencontre des jeunes', 'retraite', 'séminaire', 'service spécial',
+    'prière', 'convention', 'nuit de prière', 'évangélisation',
+    'rencontre des femmes', 'déliez-le', 'sainte cène'
   ];
 
   try {
@@ -410,33 +346,16 @@ async function loadPopupEvenement() {
 
     const now = new Date();
 
-    const candidatePosts = (data.data || []).filter(item => {
-  const rawMessage = item.message || '';
-
-  const { hasClean, hasDirty } = analyzePost(rawMessage, KEYWORDS);
-
-  // Si un mot-clé est collé à un caractère spécial n'importe où -> rejet total
-  if (hasDirty) return false;
-
-  const postDate = new Date(item.created_time);
-  const joursEcoules = (now - postDate) / (1000 * 60 * 60 * 24);
-
-  return item.full_picture &&
-         joursEcoules <= 60 &&
-         hasClean;
-});
-
-    const events = candidatePosts
+    const events = (data.data || [])
+      .filter(item => {
+        const joursEcoules = (now - new Date(item.created_time)) / 86400000;
+        return item.full_picture &&
+               joursEcoules <= 60 &&
+               hasKeyword(item.message || '', KEYWORDS);
+      })
       .map(post => ({ post, status: getEventStatus(post.message || '') }))
       .filter(({ status }) => status.isUpcoming)
-      .sort((a, b) => {
-        if (a.status.earliestStart && b.status.earliestStart) {
-          return a.status.earliestStart - b.status.earliestStart;
-        }
-        if (a.status.earliestStart) return -1;
-        if (b.status.earliestStart) return 1;
-        return new Date(b.post.created_time) - new Date(a.post.created_time);
-      })
+      .sort((a, b) => a.status.earliestStart - b.status.earliestStart)
       .map(({ post }) => post);
 
     if (events.length === 0) return;
@@ -452,15 +371,18 @@ function renderEventPopup(events) {
   const popup = document.createElement('div');
   popup.id = 'event-popup';
 
-  const slidesHTML = events.map(post => `
+  const slidesHTML = events.map(post => {
+    const [page, postId] = post.id.split('_');
+    const lien = `https://www.facebook.com/${page}/posts/${postId}`;
+
+    return `
     <div class="event-popup__slide">
-      <a href="${post.permalink_url}" target="_blank" rel="noopener">
+      <a href="${lien}" target="_blank" rel="noopener">
         <img src="${post.full_picture}" alt="Événement CEP Berée">
       </a>
       <div class="event-popup__body">
-        <!-- CORRECTION : Utilise safeTruncate pour éviter le crash JS -->
-        <p class="event-popup__msg">${safeTruncate(post.message, 150)}</p>
-        <a href="${post.permalink_url}" target="_blank" rel="noopener" class="event-popup__btn">
+        <p class="event-popup__msg">${escapeHTML(safeTruncate(post.message, 150))}</p>
+        <a href="${lien}" target="_blank" rel="noopener" class="event-popup__btn">
           <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
             <path d="M24 12.07C24 5.41 18.63 0 12 0S0 5.4 0 12.07C0 18.1 4.39 23.1 10.13 24v-8.44H7.08v-3.49h3.04V9.41c0-3.02 1.8-4.7 4.54-4.7 1.31 0 2.68.24 2.68.24v2.97h-1.5c-1.5 0-1.96.93-1.96 1.89v2.26h3.32l-.53 3.5h-2.8V24C19.62 23.1 24 18.1 24 12.07z"/>
           </svg>
@@ -468,7 +390,8 @@ function renderEventPopup(events) {
         </a>
       </div>
     </div>
-  `).join('');
+  `;
+  }).join('');
 
   const dotsHTML = events.length > 1
     ? `<div class="event-popup__dots">${events.map((_, i) =>
@@ -484,7 +407,7 @@ function renderEventPopup(events) {
   popup.innerHTML = `
     <div class="event-popup__overlay" id="event-popup-overlay"></div>
     <div class="event-popup__box">
-      <button class="event-popup__close" id="event-popup-close">✕</button>
+      <button class="event-popup__close" id="event-popup-close" aria-label="Fermer">✕</button>
       <div class="event-popup__slider" id="event-popup-slider">
         <div class="event-popup__track" id="event-popup-track">
           ${slidesHTML}
@@ -511,12 +434,8 @@ function renderEventPopup(events) {
   }
 
   function startAutoScroll() {
-    if (total > 1) {
-      clearInterval(autoScrollTimer);
-      autoScrollTimer = setInterval(() => {
-        goTo(current + 1);
-      }, 4000);
-    }
+    clearInterval(autoScrollTimer);
+    autoScrollTimer = setInterval(() => goTo(current + 1), 4000);
   }
 
   if (total > 1) {
@@ -544,11 +463,8 @@ function renderEventPopup(events) {
 
     track.addEventListener('touchend', e => {
       const diff = e.changedTouches[0].clientX - touchStartX;
-      if (diff > 50) {
-        goTo(current - 1);
-        startAutoScroll();
-      } else if (diff < -50) {
-        goTo(current + 1);
+      if (Math.abs(diff) > 50) {
+        goTo(current + (diff > 0 ? -1 : 1));
         startAutoScroll();
       }
     }, { passive: true });
@@ -563,7 +479,6 @@ function renderEventPopup(events) {
   popup.querySelector('#event-popup-close').addEventListener('click', closePopup);
   popup.querySelector('#event-popup-overlay').addEventListener('click', closePopup);
 }
-
 // ---- DOMContentLoaded (Gestionnaire global des écouteurs) ----
 document.addEventListener('DOMContentLoaded', () => {
 
